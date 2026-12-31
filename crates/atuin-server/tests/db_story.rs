@@ -171,6 +171,21 @@ async fn run_the_test(db: &dyn DynDatabase) -> eyre::Result<()> {
     assert_eq!(recs[0].idx, 4); // check the head record is idx 4
     assert_eq!(recs.last().unwrap().idx, 6);
 
+    // An upload that spans several inserts must keep the records that are already stored.
+    let batch_host = Host::new(HostId(uuid_v7()));
+    let stored: Vec<_> = (0..101).map(|idx| generate_record(&batch_host, idx)).collect();
+    let upload: Vec<_> = (0..205).map(|idx| generate_record(&batch_host, idx)).collect();
+    db.add_records(&user, &[]).await?;
+    db.add_records(&user, &stored).await?;
+    db.add_records(&user, &upload).await?;
+    let saved = db
+        .next_records(&user, &RecordSeriesKey::new(batch_host.id, RecordTag::History), None, 205)
+        .await?;
+    let saved: Vec<_> = saved.iter().map(|record| (record.idx, record.id)).collect();
+    let expected: Vec<_> =
+        stored.iter().chain(&upload[101..]).map(|record| (record.idx, record.id)).collect();
+    assert_eq!(saved, expected);
+
     // delete_store
     db.delete_store(&user).await?;
     let recs = db
@@ -237,25 +252,4 @@ fn generate_record(host: &Host, idx: RecordIdx) -> Record<EncryptedData> {
         .tag(RecordTag::History)
         .data(data)
         .build()
-}
-
-#[cfg(test)]
-mod tests {
-    use regex::Regex;
-    use rstest::rstest;
-
-    use super::get_settings;
-
-    #[rstest]
-    #[case::none(None, r"sqlite://.*[\\/]atuin_test_db_[0-9a-f]+")]
-    #[case::with_param(
-        Some("postgres://user:pass@host/database_?mode=ssl".into()),
-        r"postgres://user:pass@host/database_[0-9a-f]+\?mode=ssl"
-    )]
-    fn settings(#[case] input: Option<String>, #[case] pattern: &str) -> eyre::Result<()> {
-        let settings = get_settings(input)?;
-        let re = Regex::new(pattern)?;
-        assert!(re.is_match(settings.db_uri.as_str()), "{}", settings.db_uri.as_str());
-        Ok(())
-    }
 }

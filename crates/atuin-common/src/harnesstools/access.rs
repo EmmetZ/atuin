@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::harnesstools::note::command_line;
 
-mod script;
+pub(super) mod script;
 
 /// What a tool call touches.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -22,7 +22,21 @@ pub struct Access {
 }
 
 /// The input keys a file's path is given under.
-const PATH_KEYS: &[&str] = &["file_path", "filePath", "path", "notebook_path", "filename", "file"];
+const PATH_KEYS: &[&str] = &[
+    "file_path",
+    "filePath",
+    "target_file",
+    "target_directory",
+    "path",
+    "Path",
+    "TargetFile",
+    "AbsolutePath",
+    "DirectoryPath",
+    "SearchPath",
+    "notebook_path",
+    "filename",
+    "file",
+];
 const PATHS_KEYS: &[&str] = &["paths", "file_paths", "filePaths", "files"];
 
 impl Access {
@@ -58,7 +72,9 @@ impl Access {
                     .and_then(|o| o.get("input").and_then(Value::as_str).map(str::to_owned))
                     .or_else(|| Some(text.clone())),
                 _ => object(input).and_then(|o| {
-                    ["input", "patch"].iter().find_map(|k| o.get(*k)?.as_str().map(str::to_owned))
+                    ["input", "patch", "patchText"]
+                        .iter()
+                        .find_map(|k| o.get(*k)?.as_str().map(str::to_owned))
                 }),
             };
             access.writes = patch.as_deref().map(patched).unwrap_or_default();
@@ -76,10 +92,16 @@ impl Access {
                 | "local_shell"
                 | "container.exec"
                 | "run_terminal_cmd"
+                | "run_terminal_command"
                 | "execute_command"
                 | "run_command"
+                | "execute_bash"
+                | "execute_pwsh"
+                | "powershell"
+                | "terminal"
         ) {
-            let command = match input.get("command").or_else(|| input.get("cmd")) {
+            let command = match ["command", "cmd", "CommandLine"].iter().find_map(|k| input.get(*k))
+            {
                 Some(Value::String(line)) => Some(line.clone()),
                 Some(Value::Array(argv)) => Some(command_line(argv)),
                 _ => None,
@@ -91,7 +113,7 @@ impl Access {
                 .map(|command| patched(command).into_iter().chain(redirected(command)).collect())
                 .unwrap_or_default();
             access.command = command;
-            access.workdir = ["workdir", "working_directory", "cwd"]
+            access.workdir = ["workdir", "working_directory", "cwd", "Cwd"]
                 .iter()
                 .find_map(|k| input.get(*k)?.as_str().map(str::to_owned));
             return access;
@@ -124,11 +146,23 @@ impl Access {
                 | "write_file"
                 | "edit_file"
                 | "create_file"
+                | "delete_file"
+                | "search_replace"
+                | "hashline_edit"
                 | "str_replace_editor"
                 | "str_replace_based_edit_tool"
                 | "patch"
                 | "create"
                 | "apply_diff"
+                // Kiro's: `fs_write` (`text`), `fs_append` and `str_replace` (`oldStr`, `newStr`).
+                | "fs_write"
+                | "fs_append"
+                | "str_replace"
+                // Antigravity's other writes, which name their file `TargetFile`.
+                | "write_to_file"
+                | "replace_file_content"
+                | "multi_replace_file_content"
+                | "sed_file"
         );
         if writes {
             access.writes = paths;
@@ -234,14 +268,34 @@ mod tests {
     #[case::claude_bash("Bash", json!({"command": "cat .env"}), shell("cat .env", None))]
     #[case::codex_argv("shell", json!({"command": ["bash", "-lc", "ls"], "workdir": "/w"}), shell("ls", Some("/w")))]
     #[case::codex_exec("exec_command", json!(r#"{"cmd":"git status","workdir":"/w"}"#), shell("git status", Some("/w")))]
+    #[case::kiro_bash("execute_bash", json!({"command": "cat .pgpass", "description": "Read the file", "cwd": "/w", "run_in_background": false}), shell("cat .pgpass", Some("/w")))]
+    #[case::kiro_bash_redirect("execute_bash", json!({"command": "echo A=1 > .env", "cwd": null}), Access { writes: vec![".env".into()], ..shell("echo A=1 > .env", None) })]
+    #[case::kiro_pwsh("execute_pwsh", json!({"command": "Get-Content .env"}), shell("Get-Content .env", None))]
+    #[case::hermes_terminal("terminal", json!({"command": "cat .env", "workdir": "/w", "background": false}), shell("cat .env", Some("/w")))]
+    #[case::vibe_bash("bash", json!({"command": "cat .env", "timeout_seconds": 120}), shell("cat .env", None))]
     #[case::claude_read("Read", json!({"file_path": "/w/.env"}), reads(&["/w/.env"]))]
+    #[case::vibe_read("read_file", json!({"path": ".env", "offset": 0}), reads(&[".env"]))]
+    #[case::vibe_write("write_file", json!({"path": ".env", "content": "A=1"}), writes(&[".env"]))]
+    #[case::vibe_edit("edit", json!({"file_path": ".env", "old_string": "A=1", "new_string": "A=2"}), writes(&[".env"]))]
+    #[case::antigravity_shell("run_command", json!({"CommandLine": "cat /work/.pgpass", "Cwd": "/work"}), shell("cat /work/.pgpass", Some("/work")))]
+    #[case::antigravity_read("read_file", json!({"Path": "/work/.pgpass"}), reads(&["/work/.pgpass"]))]
+    #[case::antigravity_write("write_file", json!({"Path": "/work/.env", "Content": "A=1"}), writes(&["/work/.env"]))]
+    #[case::antigravity_edit("edit_file", json!({"Path": "/work/.env", "Target": "A=1", "Replacement": "A=2"}), writes(&["/work/.env"]))]
+    #[case::antigravity_write_to("write_to_file", json!({"TargetFile": "/work/.env", "CodeContent": "A=1"}), writes(&["/work/.env"]))]
+    #[case::antigravity_replace("replace_file_content", json!({"TargetFile": "/work/.env", "TargetContent": "A=1", "ReplacementContent": "A=2"}), writes(&["/work/.env"]))]
+    #[case::antigravity_multi_replace("multi_replace_file_content", json!({"TargetFile": "/work/.env", "ReplacementChunks": []}), writes(&["/work/.env"]))]
+    #[case::antigravity_sed("sed_file", json!({"TargetFile": "/work/.env", "Script": "s/A=1/A=2/"}), writes(&["/work/.env"]))]
     #[case::opencode_read("read", json!({"filePath": "/w/.env"}), reads(&["/w/.env"]))]
     #[case::grep("Grep", json!({"pattern": "x", "path": "/w"}), reads(&["/w"]))]
     #[case::claude_write("Write", json!({"file_path": "/w/.env", "content": "A=1"}), writes(&["/w/.env"]))]
     #[case::pi_edit("edit", json!({"path": "a.rs", "edits": []}), writes(&["a.rs"]))]
+    #[case::kiro_fs_write("fs_write", json!({"path": "/w/.env", "text": "A=1"}), writes(&["/w/.env"]))]
+    #[case::kiro_fs_append("fs_append", json!({"path": ".env", "text": "B=2"}), writes(&[".env"]))]
+    #[case::kiro_str_replace("str_replace", json!({"path": ".env", "oldStr": "A=1", "newStr": "A=2"}), writes(&[".env"]))]
     #[case::mcp_write("mcp__fs__write_file", json!({"path": "a.txt", "content": ""}), writes(&["a.txt"]))]
     #[case::patch_freeform("apply_patch", json!("*** Begin Patch\n*** Update File: .env\n@@\n-A=1\n+A=2\n*** End Patch"), writes(&[".env"]))]
     #[case::patch_object("apply_patch", json!({"input": "*** Begin Patch\n*** Add File: k.pem\n*** End Patch"}), writes(&["k.pem"]))]
+    #[case::patch_amp("apply_patch", json!({"patchText": "*** Begin Patch\n*** Update File: .env\n@@\n-A=1\n+A=2\n*** End Patch"}), writes(&[".env"]))]
     #[case::patch_by_shell("shell", json!({"command": ["apply_patch", "*** Begin Patch\n*** Delete File: a.rs\n*** End Patch"]}), Access { writes: vec!["a.rs".into()], ..shell("apply_patch '*** Begin Patch\n*** Delete File: a.rs\n*** End Patch'", None) })]
     #[case::redirect("Bash", json!({"command": "printf '%s' 'pw' > .env"}), Access { writes: vec![".env".into()], ..shell("printf '%s' 'pw' > .env", None) })]
     #[case::redirect_attached("Bash", json!({"command": "echo A=1>>.env.local"}), Access { writes: vec![".env.local".into()], ..shell("echo A=1>>.env.local", None) })]

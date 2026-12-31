@@ -1,7 +1,7 @@
 //! Machines running atuin with AI session capture on, and a sync server between them.
 //!
 //! A [`Machine`] is a temporary home with its own daemon, data and host id, the agents of
-//! [`agents`](crate::agents) laid out in it and stand-ins for their executables on its `PATH`.
+//! [`agents`](crate::agents) laid out in it and stand-ins for their executables in its `PATH`.
 //! Two machines given the same [`SyncServer`] share one account, so what one captures the other's
 //! daemon syncs down, as on two computers.
 
@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+use atuin_daemon::AiClient;
+use atuin_daemon::grpc::ai::session::pb::TailSessionsEvent;
+use futures_util::{FutureExt as _, StreamExt as _};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -101,6 +104,52 @@ pub fn wait(what: &str, mut ready: impl FnMut() -> bool) {
     });
 }
 
+/// The daemon's stream of what it stores of sessions, as `atuin threads tail` follows it.
+pub struct Tail {
+    runtime: tokio::runtime::Runtime,
+    events: tonic::Streaming<TailSessionsEvent>,
+}
+
+impl Tail {
+    /// How long to go without an event before saying what the test is still waiting for.
+    const QUIET: Duration = Duration::from_secs(10);
+
+    /// Follow the daemon listening on `socket`, from now on.
+    pub fn follow(socket: &Path) -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let events = runtime
+            .block_on(async { AiClient::new(socket.to_owned()).await?.tail_sessions(None).await })
+            .unwrap();
+        Self { runtime, events }
+    }
+
+    /// Wait for `check` to give a value, checking again each time the daemon stores something.
+    ///
+    /// This has no deadline: nextest bounds the whole test. What `check` last said was missing is
+    /// printed whenever the daemon goes quiet, so a test stopped there says why.
+    pub fn wait_for<T>(mut self, what: &str, mut check: impl FnMut() -> Result<T, String>) -> T {
+        loop {
+            // The daemon sends an event after storing what it is about, and this follows it
+            // since before the first check, so nothing is stored unseen between two checks.
+            let why = match check() {
+                Ok(value) => return value,
+                Err(why) => why,
+            };
+            let next = self.runtime.block_on(async {
+                let next = tokio::time::timeout(Self::QUIET, self.events.next()).await;
+                // One check covers everything that has arrived by now.
+                while let Some(Some(Ok(_))) = self.events.next().now_or_never() {}
+                next
+            });
+            match next {
+                Ok(Some(Ok(_))) => {}
+                Ok(ended) => panic!("the daemon stopped, waiting for {what}: {ended:?}\n{why}"),
+                Err(_) => eprintln!("still waiting for {what}: {why}"),
+            }
+        }
+    }
+}
+
 /// One computer: a home, a daemon capturing sessions, and the agents' executables.
 pub struct Machine {
     pub env: FreshEnv,
@@ -112,7 +161,10 @@ pub struct Machine {
 
 /// Cargo's scratch directory for integration tests, made if it isn't there: a test archive run in
 /// a fresh checkout has none.
-fn target_tmp() -> &'static Path {
+///
+/// Executables can run from this directory. The system temp directory can be mounted `noexec`. For
+/// example, CI's `/dev/shm` is mounted `noexec`.
+pub fn target_tmp() -> &'static Path {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
     std::fs::create_dir_all(dir).unwrap();
     dir
@@ -128,7 +180,7 @@ pub fn shared_dir() -> TempDir {
 impl Machine {
     /// A machine on its own, syncing nowhere.
     pub fn new() -> Self {
-        Self::with_config("", "capture = true\n")
+        Self::with_config("", "enabled = true\n")
     }
 
     /// A machine syncing nowhere with the settings `top` (top-level keys, then any tables) and
@@ -170,17 +222,38 @@ impl Machine {
     /// Two machines of one account on `server`, their daemons running and syncing as often as
     /// they can.
     pub fn pair(server: &SyncServer) -> (Self, Self) {
-        Self::pair_syncing(server, 1, "capture = true\n")
+        Self::pair_syncing(server, 1, "enabled = true\n")
     }
 
     /// Two machines of one account on `server` with the `[threads]` settings `threads`, their daemons
     /// running: the first's syncing as often as it can, the second's every `sync_frequency`
     /// seconds, or (0) never.
     pub fn pair_syncing(server: &SyncServer, sync_frequency: u32, threads: &str) -> (Self, Self) {
-        let one = Self::syncing(server, None, 1, threads);
+        Self::pair_as(server, sync_frequency, [threads, threads])
+    }
+
+    /// [`Self::pair_syncing`], each machine with its own `[threads]` settings.
+    pub fn pair_as(server: &SyncServer, sync_frequency: u32, threads: [&str; 2]) -> (Self, Self) {
+        let one = Self::syncing(server, None, 1, threads[0]);
         let key = one.run(&["key", "--base64"]).trim().to_owned();
-        let two = Self::syncing(server, Some((&one, &key)), sync_frequency, threads);
+        let two = Self::syncing(server, Some((&one, &key)), sync_frequency, threads[1]);
         (one, two)
+    }
+
+    /// A machine that registers a new account on `server`, its daemon never syncing.
+    pub fn registered(server: &SyncServer) -> Self {
+        Self::syncing(server, None, 0, "enabled = true\n")
+    }
+
+    /// A machine that logs into `account`'s account on `server` with `key`, its daemon never
+    /// syncing.
+    pub fn logged_in(server: &SyncServer, account: &Self, key: &str) -> Self {
+        Self::syncing(server, Some((account, key)), 0, "enabled = true\n")
+    }
+
+    /// A machine configured to sync through `server` that isn't logged in and runs no daemon.
+    pub fn logged_out(server: &SyncServer) -> Self {
+        Self::configured(Some((&server.address, 0)), "", "enabled = true\n")
     }
 
     /// A machine syncing through `server`, its daemon every `sync_frequency` seconds, with the
@@ -216,7 +289,7 @@ impl Machine {
     }
 
     /// The account name this machine registers, and the password: unique to the home.
-    fn user(&self) -> String {
+    pub fn user(&self) -> String {
         let name = self.env.home().file_name().unwrap().to_string_lossy();
         name.replace(|c: char| !c.is_ascii_alphanumeric(), "")
     }
@@ -230,7 +303,7 @@ impl Machine {
         format!("{}:{}", self.bin.path().display(), self.env.path_var())
     }
 
-    /// `atuin args` on this machine, finding the agents' stand-ins on its `PATH`.
+    /// `atuin args` on this machine, finding the agents' stand-ins in its `PATH`.
     pub fn atuin(&self, args: &[&str]) -> Command {
         let mut command = self.env.atuin(args);
         command.env("PATH", self.path_var());
@@ -267,6 +340,26 @@ impl Machine {
         drop(daemon);
     }
 
+    /// The files the daemon has open, by their real paths.
+    pub fn daemon_open_files(&self) -> Vec<PathBuf> {
+        let pid = self.daemon.as_ref().expect("the daemon isn't running").child.id();
+        let fds = PathBuf::from(format!("/proc/{pid}/fd"));
+        if fds.is_dir() {
+            return std::fs::read_dir(fds)
+                .unwrap()
+                .flatten()
+                .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+                .collect();
+        }
+        // No `/proc` (macOS): `lsof` names each open file on a line of its own, after an `n`.
+        let listed = Command::new("lsof").args(["-Fn", "-p", &pid.to_string()]).output().unwrap();
+        String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix('n'))
+            .map(PathBuf::from)
+            .collect()
+    }
+
     /// The daemon's log so far, for a failure message.
     pub fn logs(&self) -> String {
         self.daemon.as_ref().map(Process::logs).unwrap_or_default()
@@ -294,10 +387,25 @@ impl Machine {
         said_in(&self.show(id))
     }
 
-    /// Wait for `check` to give a value, as [`wait_for`], saying on failure what the daemon
-    /// logged as well.
-    fn wait_for<T>(&self, what: &str, mut check: impl FnMut() -> Result<T, String>) -> T {
-        wait_for(what, || check().map_err(|why| format!("{why}\ndaemon log:\n{}", self.logs())))
+    /// Wait for `check` to give a value, as [`Tail::wait_for`], saying what the daemon logged as
+    /// well.
+    pub fn wait_for<T>(&self, what: &str, mut check: impl FnMut() -> Result<T, String>) -> T {
+        Tail::follow(&self.env.socket()).wait_for(what, || {
+            check().map_err(|why| format!("{why}\ndaemon log:\n{}", self.logs()))
+        })
+    }
+
+    /// Wait for session `id` to hold each of `texts`, wherever in it.
+    pub fn wait_until_mentions(&self, id: &str, texts: &[&str]) {
+        self.wait_for(&format!("session {id} to mention {texts:?}"), || {
+            let show = self.show(id).to_string();
+            let missing: Vec<_> = texts.iter().filter(|text| !show.contains(**text)).collect();
+            if missing.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("it doesn't mention {missing:?}"))
+            }
+        });
     }
 
     /// What session `id` says in conversation, or why there's nothing to say.

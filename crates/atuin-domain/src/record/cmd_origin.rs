@@ -174,10 +174,16 @@ impl TryFrom<String> for CmdOrigin {
     }
 }
 
-impl TryFrom<&str> for CmdOrigin {
-    type Error = CmdOriginParseError;
+impl std::str::FromStr for CmdOrigin {
+    type Err = CmdOriginParseError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::try_from(value.to_string())
+    }
+}
+
+impl serde::Serialize for CmdOrigin {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }

@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use atuin_common::path::PathBufExt as _;
@@ -13,7 +13,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 pub const LOCAL_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SESSION: &str = "b9c063b7b7204f81a50e3e0d51031f01";
 
-/// A temporary home with the built binary on PATH and isolated Atuin data.
+/// A temporary home with the built binary in PATH and isolated Atuin data.
 pub struct FreshEnv {
     home: TempDir,
 }
@@ -118,11 +118,23 @@ pub struct Process {
 }
 
 impl Process {
-    pub fn spawn(mut command: Command) -> Self {
+    pub fn spawn(command: Command) -> Self {
         let stdout = tempfile::tempfile().unwrap();
+        let child_stdout = stdout.try_clone().unwrap();
+        Self::spawn_with(command, stdout, child_stdout)
+    }
+
+    /// Run `command` with a stdout that nobody reads, as when `head` leaves a pipe early.
+    pub fn spawn_with_closed_stdout(command: Command) -> Self {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        Self::spawn_with(command, tempfile::tempfile().unwrap(), writer)
+    }
+
+    fn spawn_with(mut command: Command, stdout: File, child_stdout: impl Into<Stdio>) -> Self {
         let stderr = tempfile::tempfile().unwrap();
         let child = command
-            .stdout(stdout.try_clone().unwrap())
+            .stdout(child_stdout)
             .stderr(stderr.try_clone().unwrap())
             .spawn()
             .expect("failed to spawn command");

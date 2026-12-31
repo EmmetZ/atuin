@@ -28,17 +28,25 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::harnesstools::AnyHarness;
+use enum_dispatch::enum_dispatch;
+
 use crate::harnesstools::rehydrate::{MERGED_FIELD, RehydrateMessage};
 use crate::harnesstools::session::synthetic::{SYNTHETIC, content_hash, synthetic_id};
 use crate::harnesstools::session::{Message, SessionId};
 
+mod amp;
+mod antigravity;
 mod ccode;
 mod codex;
 mod copilot;
+mod grok;
+mod hermes;
+mod kimi;
+mod kiro;
 pub mod liveness;
 mod opencode;
 mod pi;
+mod vibe;
 
 pub use liveness::{Dirs, Liveness, ProcessInfo, Processes, RECENT, Seen, TableEntry};
 
@@ -208,6 +216,7 @@ fn pid_note(pid: Option<u32>) -> String {
 }
 
 /// The harness side of fast-forwarding a session (see the module docs).
+#[enum_dispatch]
 pub trait SessionSync {
     /// What this machine's native copy of session `id` holds; `None` when it has none.
     #[allow(async_fn_in_trait)]
@@ -270,61 +279,6 @@ pub trait SessionSync {
     ) -> Result<ReplaceOutcome, SyncError>;
 }
 
-impl SessionSync for AnyHarness {
-    async fn local_tip(&self, id: &str) -> Result<Option<LocalTip>, SyncError> {
-        match self {
-            Self::ClaudeCode(h) => h.local_tip(id).await,
-            Self::Codex(h) => h.local_tip(id).await,
-            Self::Copilot(h) => h.local_tip(id).await,
-            Self::Opencode(h) => h.local_tip(id).await,
-            Self::Pi(h) => h.local_tip(id).await,
-        }
-    }
-
-    async fn is_live(&self, id: &str, cwd: Option<&Path>) -> Liveness {
-        match self {
-            Self::ClaudeCode(h) => h.is_live(id, cwd).await,
-            Self::Codex(h) => h.is_live(id, cwd).await,
-            Self::Copilot(h) => h.is_live(id, cwd).await,
-            Self::Opencode(h) => h.is_live(id, cwd).await,
-            Self::Pi(h) => h.is_live(id, cwd).await,
-        }
-    }
-
-    async fn append(
-        &self,
-        id: &str,
-        base: &LocalTip,
-        lines: &[RehydrateMessage],
-        options: &AppendOptions<'_>,
-    ) -> Result<AppendOutcome, SyncError> {
-        match self {
-            Self::ClaudeCode(h) => h.append(id, base, lines, options).await,
-            Self::Codex(h) => h.append(id, base, lines, options).await,
-            Self::Copilot(h) => h.append(id, base, lines, options).await,
-            Self::Opencode(h) => h.append(id, base, lines, options).await,
-            Self::Pi(h) => h.append(id, base, lines, options).await,
-        }
-    }
-
-    async fn replace(
-        &self,
-        id: &str,
-        base: &LocalTip,
-        branch: &[RehydrateMessage],
-        options: &AppendOptions<'_>,
-        backups: &Path,
-    ) -> Result<ReplaceOutcome, SyncError> {
-        match self {
-            Self::ClaudeCode(h) => h.replace(id, base, branch, options, backups).await,
-            Self::Codex(h) => h.replace(id, base, branch, options, backups).await,
-            Self::Copilot(h) => h.replace(id, base, branch, options, backups).await,
-            Self::Opencode(h) => h.replace(id, base, branch, options, backups).await,
-            Self::Pi(h) => h.replace(id, base, branch, options, backups).await,
-        }
-    }
-}
-
 /// Refuse to write under a harness that is, or may be, writing the session itself.
 const fn require_idle(liveness: Liveness) -> Result<(), SyncError> {
     match liveness {
@@ -336,14 +290,14 @@ const fn require_idle(liveness: Liveness) -> Result<(), SyncError> {
 
 /// `f`, a liveness read on the blocking pool; [`Liveness::Unknown`] when it can't be run.
 async fn blocking_liveness(f: impl FnOnce() -> Liveness + Send + 'static) -> Liveness {
-    tokio::task::spawn_blocking(f).await.unwrap_or(Liveness::Unknown)
+    crate::sync::spawn_blocking(f).await.unwrap_or(Liveness::Unknown)
 }
 
 /// Run `f` on the blocking pool.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, SyncError> + Send + 'static,
 ) -> Result<T, SyncError> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| SyncError::Other(e.to_string()))?
+    crate::sync::spawn_blocking(f).await.map_err(|e| SyncError::Other(e.to_string()))?
 }
 
 /// The non-empty lines of a JSONL transcript, as its readers split it.
@@ -434,7 +388,7 @@ fn replace_jsonl_with(
     if Stamp::of(current) != stamp {
         return Err(SyncError::Changed);
     }
-    let backup = keep_backup(path, current, backups, time::OffsetDateTime::now_utc())?;
+    let backup = keep_backup(path, current, backups, jiff::Timestamp::now())?;
     match replace(path, bytes, &|now| Stamp::of(now) == stamp) {
         Ok(()) => Ok((backup, None)),
         // The transcript holds the branch now: the backup is all that is left of the copy as it
@@ -462,7 +416,7 @@ fn keep_backup(
     path: &Path,
     bytes: &[u8],
     backups: &Path,
-    at: time::OffsetDateTime,
+    at: jiff::Timestamp,
 ) -> Result<PathBuf, SyncError> {
     std::fs::create_dir_all(backups)?;
     let mut n = 0;
@@ -481,19 +435,10 @@ fn keep_backup(
 /// `<its file stem>-<at, to the millisecond, UTC>[-<n>].<its extension>`, `n` counting from 1 the
 /// names already taken. In a directory of atuin's own, so no harness lists it with its sessions,
 /// whatever its extension.
-fn backup_path(path: &Path, backups: &Path, at: time::OffsetDateTime, n: u32) -> Option<PathBuf> {
+fn backup_path(path: &Path, backups: &Path, at: jiff::Timestamp, n: u32) -> Option<PathBuf> {
     let stem = path.file_stem()?.to_string_lossy();
     let ext = path.extension().map_or_else(|| "jsonl".into(), |e| e.to_string_lossy());
-    let when = format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}.{:03}Z",
-        at.year(),
-        u8::from(at.month()),
-        at.day(),
-        at.hour(),
-        at.minute(),
-        at.second(),
-        at.millisecond()
-    );
+    let when = at.strftime("%Y%m%dT%H%M%S%.3fZ");
     let again = if n == 0 {
         String::new()
     } else {

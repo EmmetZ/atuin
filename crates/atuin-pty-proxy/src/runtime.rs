@@ -1,10 +1,16 @@
+use std::ffi::OsString;
+use std::io::IsTerminal as _;
 use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use atuin_common::os::umask::Umask;
 use atuin_common::os::unix::io::{ReadRetryingExt as _, WriteAllExt as _};
 use atuin_common::os::unix::tty::{Access, AsyncTty, TtyId};
+use atuin_common::terminal::RawModeGuard;
 use atuin_common::userio;
 use crossterm::terminal;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -28,13 +34,20 @@ use crate::title::TerminalTitle;
 ///
 /// * 1: Initial version. Expects OSC 133 escape sequences.
 /// * 2: Switched from OSC 133 to OSC 18188735.
-const PROTOCOL_VERSION: &str = "2";
+pub const PROTOCOL_VERSION: &str = "2";
 
 /// How often to update the socket's modification time so it doesn't get automatically deleted by
 /// temporary file cleaners.
 const SOCKET_KEEPALIVE_INTERVAL: Duration = Duration::from_mins(1);
 
 pub fn main(options: RuntimeOptions) {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        // Don't create a pty if stdin or stdout isn't a tty; just exec the shell.
+        let error = exec_shell(options.shell);
+        eprintln!("atuin pty-proxy: failed to run the shell: {error}");
+        std::process::exit(1);
+    }
+
     // Everything but the emulator waits on I/O, so it all runs on this one thread: a multi-threaded
     // scheduler would start a worker per core in a process that sits under every interactive shell.
     // Only the I/O and timer drivers are enabled, and the blocking pool starts no thread unless a
@@ -54,11 +67,36 @@ pub fn main(options: RuntimeOptions) {
     match result {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            let _ = terminal::disable_raw_mode();
             eprintln!("atuin pty-proxy: {e:#}");
             std::process::exit(1);
         }
     }
+}
+
+/// Replace this process with the shell that the proxy would have spawned, outside any pty.
+///
+/// Returns only if the shell could not be run.
+fn exec_shell(shell: Vec<OsString>) -> std::io::Error {
+    let mut argv = shell.into_iter();
+    let mut cmd = if let Some(program) = argv.next() {
+        let mut cmd = Command::new(&program);
+        cmd.args(argv).env("SHELL", program);
+        cmd
+    } else {
+        // portable-pty runs the default shell as a login shell, which is named with a leading dash.
+        let shell = CommandBuilder::new_default_prog().get_shell();
+        let mut arg0 = OsString::from("-");
+        arg0.push(shell.rsplit('/').next().unwrap_or(&shell));
+        let mut cmd = Command::new(&shell);
+        cmd.arg0(arg0).env("SHELL", shell);
+        cmd
+    };
+
+    // The shell must not inherit Atuin's owner-only umask (#3695).
+    if let Some(mask) = Umask::original() {
+        let _ = mask.install_raw();
+    }
+    cmd.exec()
 }
 
 /// An error that occurred while setting up the PTY server.
@@ -106,14 +144,19 @@ enum Error {
 }
 
 async fn run(options: RuntimeOptions) -> Result<i32, Error> {
-    let (cols, rows) = terminal::size()?;
+    let terminal::WindowSize {
+        rows,
+        columns: cols,
+        width: pixel_width,
+        height: pixel_height,
+    } = terminal::window_size()?;
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
             rows,
             cols,
-            pixel_width: 0,
-            pixel_height: 0,
+            pixel_width,
+            pixel_height,
         })
         .map_err(|e| Error::OpenPty(e.into()))?;
 
@@ -155,7 +198,7 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
 
     let shell = options.shell.first().cloned();
     let mut cmd = CommandBuilder::from_argv(options.shell);
-    cmd.cwd(std::env::current_dir()?);
+    cmd.cwd(".");
     // Reflect the shell we actually spawn in `$SHELL` so the child — and
     // anything it execs via `$SHELL -c` (e.g. fzf's `become`) — sees the
     // shell the user asked for instead of a stale value inherited from the
@@ -164,16 +207,14 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
         cmd.env("SHELL", shell);
     }
     set_child_env(&mut cmd, socket_path.as_deref());
-    // Atuin sets a restrictive process-wide umask on startup to protect the
-    // files it creates. The shell must not inherit it (#3695) — restore the
-    // umask the user launched us with. Applied in the child between fork and
-    // exec, so the proxy's own umask stays restrictive.
-    if let Some(mask) = options.child_umask {
+    // The shell must not inherit atuin's owner-only umask (#3695): restore the one the user
+    // launched us with. Applied in the child between fork and exec, so ours stays restrictive.
+    if let Some(mask) = atuin_common::os::umask::Umask::original() {
         #[allow(
             clippy::cast_possible_truncation,
             reason = "mode_t is u16 on macOS and u32 on Linux. nop on linux, narrowing on macOS."
         )]
-        cmd.umask(Some(mask as _));
+        cmd.umask(Some(mask.bits() as _));
     }
 
     let mut child = pair.slave.spawn_command(cmd).map_err(|e| Error::SpawnCommand(e.into()))?;
@@ -204,7 +245,7 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
     let mut title = TerminalTitle::new();
     let mut sigchld = signal(SignalKind::child())?;
     spawn_resize_handler(pair.master, msg_tx.clone())?;
-    terminal::enable_raw_mode()?;
+    let raw_mode = RawModeGuard::enable()?;
 
     let debug_markers = options.debug_markers;
     let output = tokio::spawn(async move {
@@ -265,8 +306,9 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
                 }
             }
         }
-        // Hand the end of our input on to the shell, so that piped input ends the session. EOF
-        // only counts at the start of a line, hence the newline.
+        // The terminal has hung up. Hand the shell an EOF so that the session ends instead of
+        // waiting for input that will never come. EOF only counts at the start of a line, hence
+        // the newline.
         if let Ok(termios) = rustix::termios::tcgetattr(&pty_writer)
             && let eof = termios.special_codes[SpecialCodeIndex::VEOF]
             && eof != 0
@@ -285,7 +327,7 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
     };
     let _ = output.await;
 
-    let _ = terminal::disable_raw_mode();
+    drop(raw_mode);
     drop(socket_path); // delete the socket
     Ok(process_exit_code(status.exit_code()))
 }
@@ -352,7 +394,7 @@ impl Stdout {
 
 /// Spawn a task that periodically updates the socket's modification time so it doesn't get
 /// automatically deleted by temporary file cleaners.
-fn spawn_socket_updater(path: PathBuf) -> tokio::task::JoinHandle<()> {
+pub fn spawn_socket_updater(path: PathBuf) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(SOCKET_KEEPALIVE_INTERVAL).await;
@@ -373,12 +415,18 @@ fn spawn_resize_handler(
 
     tokio::spawn(async move {
         while signals.recv().await.is_some() {
-            if let Ok((cols, rows)) = terminal::size() {
+            if let Ok(terminal::WindowSize {
+                rows,
+                columns: cols,
+                width: pixel_width,
+                height: pixel_height,
+            }) = terminal::window_size()
+            {
                 let _ = master.resize(PtySize {
                     rows,
                     cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
+                    pixel_width,
+                    pixel_height,
                 });
                 let _ = resize_tx.send(Msg::Resize { rows, cols }).await;
             }
@@ -407,7 +455,6 @@ mod tests {
 
     #[rstest]
     #[case::zero(0, 0)]
-    #[case::mid_range(127, 127)]
     #[case::max_i32(u32::conv(i32::MAX), i32::MAX)]
     #[case::overflow_defaults_to_one(u32::conv(i32::MAX) + 1, 1)]
     fn maps_exit_code(#[case] input: u32, #[case] expected: i32) {

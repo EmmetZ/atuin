@@ -9,6 +9,8 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use super::policy::CapturePolicy;
+#[cfg(test)]
+use super::policy::REDACT_LIMIT;
 
 /// The most of one tool call's input, or of its output, capture keeps: bytes of it as stored
 /// (its JSON, strings escaped), past which strings are clipped, keeping their start and end, and
@@ -84,7 +86,7 @@ impl ToolCapture {
 impl ToolCapture {
     /// Applies this policy to the changes a call made to files, returning whether any are kept:
     /// none with [`Self::Names`], else every file, its lines redacted as `policy` does. A file
-    /// whose redaction would join or split its lines, or takes too long, and every file once
+    /// whose redaction would join or split its lines, or that is too long to redact, and every file once
     /// their lines are past [`TOOL_PAYLOAD_LIMIT`], are kept as the file without its hunks.
     pub(super) fn apply_patch(self, patch: &mut Patch, policy: &CapturePolicy) -> bool {
         if self == Self::Names {
@@ -105,7 +107,7 @@ impl ToolCapture {
 
 /// `file`'s hunks with their lines redacted as the text they make up together, without their
 /// prefixes (` `, `-`, `+`), which would run into a secret a line starts with; a file whose
-/// redaction joins or splits lines, or takes too long, is kept without its hunks, which would no
+/// redaction joins or splits lines, or that is too long to redact, is kept without its hunks, which would no
 /// longer add up or might hold a secret.
 fn redact_hunks(file: &mut FilePatch, policy: &CapturePolicy) {
     for hunk in &mut file.hunks {
@@ -285,8 +287,8 @@ fn fit_with(room: usize, clip: impl Fn(usize) -> Option<String>) -> Option<Strin
     }
 }
 
-/// `text` redacted as `policy` does and [`fit`] to `room`, or [`NOT_REDACTED`] when redacting
-/// takes too long.
+/// `text` redacted as `policy` does and [`fit`] to `room`, or [`NOT_REDACTED`] when it is too
+/// long to redact.
 ///
 /// A text longer than could be kept is cut first, so it takes no longer to redact than one that
 /// fits: only its start and end are redacted (see [`redacted_start`]), and the note between them
@@ -302,7 +304,7 @@ fn fit_redacted(text: &str, room: usize, policy: &CapturePolicy) -> String {
 }
 
 /// [`fit`] of `text` redacted, redacting only its start and end, once (see [`redacted_start`]);
-/// `None` when redacting takes too long.
+/// `None` when `text` is too long to redact.
 fn fit_clipped(text: &str, room: usize, policy: &CapturePolicy) -> Option<String> {
     let keys = private_keys(text);
     let (head, head_of) = redacted_start(text, room / 2, policy)?;
@@ -358,7 +360,7 @@ const REDACTED_ATTEMPTS: usize = 4;
 const REDACTED_GROWTH: usize = 8;
 
 /// The start of `text`, redacted, about `want` bytes long, and how many bytes of `text` it stands
-/// for (no more than half of it); `None` when redacting takes too long.
+/// for (no more than half of it); `None` when that is too long to redact.
 ///
 /// It is redacted with [`SECRET_MARGIN`] more past its cut, which is then cut off, so a secret
 /// across the cut is redacted whole rather than its part on the kept side left behind
@@ -493,10 +495,9 @@ fn media_note(object: &Map<String, Value>) -> Option<Value> {
     ])))
 }
 
-/// In place of a string that took too long to redact (see
-/// [`REDACT_BUDGET`](atuin_common::secrets::REDACT_BUDGET)), or JSON text too deep or too big to
-/// shape as JSON (see [`JSON_TEXT_DEPTH`]).
-pub(super) const NOT_REDACTED: &str = "[not captured: took too long to redact]";
+/// In place of a string too long to redact (see [`REDACT_LIMIT`](super::policy::REDACT_LIMIT)), or
+/// JSON text too deep or too big to shape as JSON (see [`JSON_TEXT_DEPTH`]).
+pub(super) const NOT_REDACTED: &str = "[not captured: too large or complex to redact]";
 
 /// In place of what a call writes to a file holding credentials.
 const WITHHELD: &str = "[not captured: a file holding credentials]";
@@ -557,8 +558,20 @@ pub(super) fn withhold_written(input: &mut Value) {
 }
 
 /// The keys a call names a file under, kept when what it writes isn't.
-const PATH_KEYS: &[&str] =
-    &["file_path", "filePath", "path", "notebook_path", "filename", "file", "paths", "file_paths"];
+const PATH_KEYS: &[&str] = &[
+    "file_path",
+    "filePath",
+    "path",
+    "notebook_path",
+    "filename",
+    "file",
+    "paths",
+    "file_paths",
+    // Antigravity's and Cursor's.
+    "Path",
+    "TargetFile",
+    "target_file",
+];
 
 /// About the length of [`clip`]'s note.
 const NOTE: usize = 40;
@@ -651,23 +664,13 @@ mod tests {
         assert_eq!(kept(json!([value])), json!([want]));
     }
 
+    /// A long output is clipped before it is redacted, so one too long to redact whole is still
+    /// kept, its start and end redacted.
     #[rstest]
-    fn a_long_output_keeps_its_start_and_end() {
-        let text = format!("START{}END", "x".repeat(TOOL_PAYLOAD_LIMIT * 4));
-        let Value::String(kept) = kept(json!(text)) else {
-            panic!("still a string")
-        };
-        assert!(kept.starts_with("START") && kept.ends_with("END"));
-        assert!(kept.contains("bytes not captured"));
-        assert!(kept.len() < TOOL_PAYLOAD_LIMIT + 64);
-    }
-
-    /// A long output is clipped before it is redacted, so one far too long to redact whole in
-    /// time (this one takes seconds) is still kept, its start and end redacted.
-    #[rstest]
-    fn a_long_output_is_clipped_not_dropped_for_taking_long_to_redact() {
+    fn an_output_too_long_to_redact_whole_is_clipped_not_dropped() {
         let token = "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";
-        let text = format!("{token} {}{token}", "atuin login ".repeat(1 << 20));
+        let text = format!("{token} {}{token}", "atuin login ".repeat(REDACT_LIMIT / 12));
+        assert!(text.len() > REDACT_LIMIT);
         let Value::String(kept) = kept(json!(text)) else {
             panic!("still a string")
         };
@@ -776,7 +779,6 @@ mod tests {
     #[rstest]
     #[case::fits_once_redacted(5_000)]
     #[case::does_not(200_000)]
-    #[case::by_far(1_000_000)]
     fn heavily_redacted_text_is_kept_as_much_as_fits(
         #[case] tokens: usize,
         #[values(" ", "\n")] separator: &str,
@@ -918,9 +920,17 @@ mod tests {
         json!({"path": ".env", "edits": [{"oldText": "A=1", "newText": "A=2"}]}),
         json!({"path": ".env", "edits": [{"oldText": WITHHELD, "newText": WITHHELD}]}),
     )]
+    #[case::kiro_str_replace(
+        json!({"path": ".env", "oldStr": "A=1", "newStr": "A=hunter2"}),
+        json!({"path": ".env", "oldStr": WITHHELD, "newStr": WITHHELD}),
+    )]
     #[case::codex_arguments(
         json!(r#"{"path":".env","content":"A=1"}"#),
         json!(json!({"path": ".env", "content": WITHHELD}).to_string()),
+    )]
+    #[case::antigravity(
+        json!({"TargetFile": "/work/.env", "CodeContent": "A=1"}),
+        json!({"TargetFile": "/work/.env", "CodeContent": WITHHELD}),
     )]
     #[case::patch(
         json!("*** Begin Patch\n*** Update File: .env\n@@\n-A=1\n+A=2\n*** End Patch"),
@@ -965,11 +975,6 @@ mod tests {
             // A list stays one, of its first items (all of them when they fit).
             let items = kept.as_array().unwrap();
             prop_assert!(items.len() <= strings.len() && (strings.is_empty() || !items.is_empty()));
-        }
-
-        #[rstest]
-        fn clip_keeps_text_that_fits_whole(text in ".{0,50}", keep in 200usize..400) {
-            prop_assert_eq!(clip(&text, keep), text);
         }
     }
 

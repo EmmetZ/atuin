@@ -237,7 +237,7 @@ impl Cmd {
             let context = atuin_client::database::current_context(settings).await?;
 
             // Get the last N+1 commands, filtering by the default mode
-            let filters = [settings.default_filter_mode(context.git_root.is_some())];
+            let filters = [settings.default_filter_mode(context.vcs_root.is_some())];
 
             let mut history =
                 history_db.list(filters, &context, Some(count), false, false, None).await?;
@@ -556,7 +556,7 @@ impl Cmd {
         }
     }
 
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(
         self,
         settings: &Settings,

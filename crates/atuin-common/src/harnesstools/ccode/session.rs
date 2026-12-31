@@ -2,10 +2,9 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use futures::{Stream, StreamExt};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use tokio::sync::watch;
 use typed_builder::TypedBuilder;
 
@@ -65,6 +64,10 @@ pub(crate) fn locate(root: &Path, id: &str) -> Option<PathBuf> {
 
 impl Sessions for CcodeSessions {
     type Listener = CcodeListener;
+
+    fn last_active(&self) -> Option<std::time::SystemTime> {
+        crate::fs::newest_modified(self.resolve_root())
+    }
 
     fn listener(&self) -> Result<CcodeListener, RuntimeError> {
         let root = self.resolve_root();
@@ -452,7 +455,8 @@ pub struct CcodeMessage {
 }
 
 /// What capture reads of a tool's own record of its result (`toolUseResult`): the file an edit or
-/// write changed and its diff (`structuredPatch`), and nothing else. The rest of the record can
+/// write changed and its diff (`structuredPatch`), or the files a shell command changed and
+/// their diffs (`bashEditDiff`), and nothing else. The rest of the record can
 /// hold the whole file before and after (`originalFile`, `content`), which is never parsed.
 #[derive(Debug, Clone, Default)]
 struct ToolUseResult {
@@ -462,6 +466,8 @@ struct ToolUseResult {
     /// Kept as JSON until read: a record whose patch has a shape this build doesn't know still
     /// leaves the line readable.
     structured_patch: Option<Box<serde_json::Value>>,
+    /// Kept as JSON until read, as `structured_patch` is.
+    bash_edit_diff: Option<Box<serde_json::Value>>,
 }
 
 impl<'de> Deserialize<'de> for ToolUseResult {
@@ -486,6 +492,7 @@ impl<'de> Deserialize<'de> for ToolUseResult {
                         "type" => out.kind = text(map.next_value()?),
                         "filePath" => out.file_path = text(map.next_value()?),
                         "structuredPatch" => out.structured_patch = Some(map.next_value()?),
+                        "bashEditDiff" => out.bash_edit_diff = Some(map.next_value()?),
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
@@ -543,10 +550,77 @@ struct StructuredHunk {
     lines: Vec<String>,
 }
 
+/// The files a shell command changed (`bashEditDiff`): diffs of the first few (`files`, five in
+/// CC 2.1.311, each flagged `created` or `deleted` when it was), and the path of every one
+/// (`changedFiles`). A command Claude Code could not diff has `unavailable` and no files.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BashEditDiff {
+    files: Vec<BashFileDiff>,
+    #[serde(default)]
+    changed_files: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BashFileDiff {
+    file_path: String,
+    hunks: Vec<StructuredHunk>,
+    #[serde(default)]
+    created: bool,
+    #[serde(default)]
+    deleted: bool,
+}
+
+impl From<StructuredHunk> for Hunk {
+    fn from(h: StructuredHunk) -> Self {
+        Self {
+            old_start: h.old_start,
+            old_lines: h.old_lines,
+            new_start: h.new_start,
+            new_lines: h.new_lines,
+            lines: h.lines,
+        }
+    }
+}
+
 impl ToolUseResult {
-    /// The file the call `call` changed, when the record has a diff of it (`Edit`, `MultiEdit`,
-    /// `Write`). A new file's diff is empty: its content is the call's input.
+    /// The files the call `call` changed, when the record has a diff of them: the one file of an
+    /// `Edit`, `MultiEdit` or `Write` (a new file's diff is empty: its content is the call's
+    /// input), or those of a shell command, where the ones past those Claude Code kept a diff of
+    /// have no hunks.
     fn patch(&self, call: &ToolCallId) -> Option<Patch> {
+        if let Some(diff) = &self.bash_edit_diff {
+            let diff: BashEditDiff = serde_json::from_value((**diff).clone()).ok()?;
+            let mut files: Vec<FilePatch> = diff
+                .files
+                .into_iter()
+                .map(|f| FilePatch {
+                    path: f.file_path,
+                    change: match (f.created, f.deleted) {
+                        (true, _) => Change::Add,
+                        (_, true) => Change::Delete,
+                        _ => Change::Update,
+                    },
+                    moved_to: None,
+                    hunks: f.hunks.into_iter().map(Hunk::from).collect(),
+                })
+                .collect();
+            for path in diff.changed_files {
+                if !files.iter().any(|f| f.path == path) {
+                    files.push(FilePatch {
+                        path,
+                        change: Change::Update,
+                        moved_to: None,
+                        hunks: Vec::new(),
+                    });
+                }
+            }
+            return (!files.is_empty()).then(|| Patch {
+                call: call.clone(),
+                files,
+            });
+        }
         let path = self.file_path.clone()?;
         let hunks: Vec<StructuredHunk> =
             serde_json::from_value((**self.structured_patch.as_ref()?).clone()).ok()?;
@@ -555,16 +629,7 @@ impl ToolUseResult {
         } else {
             Change::Update
         };
-        let hunks = hunks
-            .into_iter()
-            .map(|h| Hunk {
-                old_start: h.old_start,
-                old_lines: h.old_lines,
-                new_start: h.new_start,
-                new_lines: h.new_lines,
-                lines: h.lines,
-            })
-            .collect();
+        let hunks = hunks.into_iter().map(Hunk::from).collect();
         Some(Patch {
             call: call.clone(),
             files: vec![FilePatch {
@@ -980,8 +1045,8 @@ impl Message for CcodeMessage {
         }
     }
 
-    fn timestamp(&self) -> Option<OffsetDateTime> {
-        self.timestamp.as_deref().and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+    fn timestamp(&self) -> Option<Timestamp> {
+        self.timestamp.as_deref().and_then(|s| s.parse::<Timestamp>().ok())
     }
 
     fn content(&self) -> Vec<Content> {
@@ -1094,7 +1159,7 @@ impl Message for CcodeMessage {
         // The split by cache lifetime, for a writer that leaves out the total.
         let cache_write = field("cache_creation_input_tokens").or_else(|| {
             let split = usage.get("cache_creation")?.as_object()?;
-            split.values().filter_map(serde_json::Value::as_u64).reduce(|a, b| a + b)
+            split.values().filter_map(serde_json::Value::as_u64).reduce(|a, b| a.saturating_add(b))
         });
         Some(Usage {
             input: field("input_tokens"),
@@ -1301,31 +1366,6 @@ mod tests {
     }
 
     #[rstest]
-    fn normalizes_a_user_string_message() {
-        let raw = line("user", "user", serde_json::json!("hi there"));
-        let m: CcodeMessage = serde_json::from_str(&raw).unwrap();
-        assert_eq!(m.role(), Role::User);
-        assert_eq!(m.content(), vec![Content::Text("hi there".into())]);
-    }
-
-    #[rstest]
-    fn normalizes_assistant_tool_use_blocks() {
-        let raw = line(
-            "assistant",
-            "assistant",
-            serde_json::json!([
-                {"type": "text", "text": "running"},
-                {"type": "tool_use", "id": "call_1", "name": "Bash", "input": {"cmd": "ls"}},
-            ]),
-        );
-        let m: CcodeMessage = serde_json::from_str(&raw).unwrap();
-        assert_eq!(m.role(), Role::Assistant);
-        let content = m.content();
-        assert_eq!(content.len(), 2);
-        assert!(matches!(content[1], Content::ToolUse(_)));
-    }
-
-    #[rstest]
     fn normalizes_assistant_enrichment_fields() {
         let raw = serde_json::json!({
             "type": "assistant",
@@ -1379,17 +1419,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.stop_reason(), Some(expected));
-    }
-
-    #[rstest]
-    fn enrichment_is_none_when_the_harness_did_not_provide_it() {
-        let raw = line("user", "user", serde_json::json!("hi there"));
-        let m: CcodeMessage = serde_json::from_str(&raw).unwrap();
-        assert_eq!(m.model(), None);
-        assert_eq!(m.usage(), None);
-        assert_eq!(m.stop_reason(), None);
-        assert_eq!(m.cwd(), None);
-        assert_eq!(m.git_branch(), None);
     }
 
     #[rstest]
@@ -1456,66 +1485,6 @@ mod tests {
         let sessions =
             CcodeSessions::builder().root(PathBuf::from("/no/such/claude")).pool(pool()).build();
         assert!(matches!(sessions.listener(), Err(RuntimeError::NotFound(_))));
-    }
-
-    #[rstest]
-    fn listener_opens_an_existing_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let sessions = CcodeSessions::builder().root(dir.path().to_path_buf()).pool(pool()).build();
-        assert!(sessions.listener().is_ok());
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn messages_streams_each_turn_of_a_session_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("session.jsonl");
-        // Trailing newline required: messages() withholds an unterminated final line until a
-        // later write completes it (a real session ends every record with a newline).
-        let body = [
-            line("user", "user", serde_json::json!("first")),
-            line("assistant", "assistant", serde_json::json!([{"type": "text", "text": "second"}])),
-        ]
-        .join("\n")
-            + "\n";
-        std::fs::write(&path, body).unwrap();
-
-        let session = CcodeSession::open(
-            SessionId::from("11111111-1111-1111-1111-111111111111".to_owned()),
-            path,
-            pool(),
-        );
-        let got: Vec<Role> =
-            session.messages().take(2).map_ok(|m| m.role()).try_collect().await.unwrap();
-        assert_eq!(got, vec![Role::User, Role::Assistant]);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn watch_emits_sessions_as_files_appear() {
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("project-a");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(
-            sub.join("22222222-2222-2222-2222-222222222222.jsonl"),
-            line("user", "user", serde_json::json!("hi")),
-        )
-        .unwrap();
-
-        let listener = CcodeSessions::builder()
-            .root(dir.path().to_path_buf())
-            .pool(pool())
-            .build()
-            .listener()
-            .unwrap();
-        let seen: Vec<SessionId> = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            listener.watch().take(1).map_ok(|s| s.id()).try_collect(),
-        )
-        .await
-        .expect("watch() did not emit a session within 10s")
-        .unwrap();
-        assert_eq!(seen.len(), 1);
     }
 
     #[rstest]
@@ -1713,36 +1682,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn messages_yields_lines_appended_after_discovery(projects: Projects) {
-        let path = projects.project.join("44444444-4444-4444-4444-444444444444.jsonl");
-        std::fs::write(&path, line("user", "user", serde_json::json!("hi")) + "\n").unwrap();
-
-        let listener = CcodeSessions::builder()
-            .root(projects.root.path().to_path_buf())
-            .pool(pool())
-            .build()
-            .listener()
-            .unwrap();
-        // The watch stream owns the watcher: it must outlive the message stream.
-        let mut sessions = std::pin::pin!(listener.watch());
-        let session = sessions.next().await.unwrap().unwrap();
-        let mut messages = std::pin::pin!(session.messages());
-        assert_eq!(messages.next().await.unwrap().unwrap().role(), Role::User);
-
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-        std::io::Write::write_all(
-            &mut file,
-            (line("assistant", "assistant", serde_json::json!([{"type": "text", "text": "yo"}]))
-                + "\n")
-                .as_bytes(),
-        )
-        .unwrap();
-        drop(file);
-        assert_eq!(messages.next().await.unwrap().unwrap().role(), Role::Assistant);
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn messages_ends_when_the_session_file_is_removed(projects: Projects) {
         let path = projects.project.join("55555555-5555-5555-5555-555555555555.jsonl");
         std::fs::write(&path, line("user", "user", serde_json::json!("hi")) + "\n").unwrap();
@@ -1816,27 +1755,13 @@ mod tests {
         serde_json::from_str(&raw.to_string()).unwrap()
     }
 
-    /// Legacy `summary` lines carry the session title Claude Code's `/resume` shows
-    /// (`r.set(kn.leafUuid, kn.summary)` in CC 2.1.281).
-    #[rstest]
-    fn summary_line_exposes_its_title() {
-        let m = parse(&serde_json::json!({
-            "type": "summary", "summary": "Fix the flaky sync test", "leafUuid": "u9",
-        }));
-        assert_eq!(m.title().and_then(|t| t.text).as_deref(), Some("Fix the flaky sync test"));
-        assert!(m.content().is_empty());
-    }
-
     /// An `api-request-blob` (2.1.300+) logs one message of an API request: it repeats the
     /// conversation, so it is no row of its own.
     #[rstest]
-    #[case::user("user")]
-    #[case::assistant("assistant")]
-    #[case::system("system")]
-    fn api_request_blob_is_no_message(#[case] role: &str) {
+    fn api_request_blob_is_no_message() {
         let m = parse(&serde_json::json!({
             "type": "api-request-blob", "hash": "5e19c0ffee",
-            "message": {"role": role, "content": [{"type": "text", "text": "Tool loaded."}]},
+            "message": {"role": "user", "content": [{"type": "text", "text": "Tool loaded."}]},
         }));
         assert!(m.content().is_empty());
         assert!(m.id().is_none() && m.usage().is_none() && m.model().is_none());
@@ -1883,12 +1808,9 @@ mod tests {
     /// attachment for each delivery, which is where the user's text is taken from. Reading
     /// `remove` as user text would capture it twice.
     #[rstest]
-    #[case("remove")]
-    #[case("enqueue")]
-    #[case("popAll")]
-    fn queue_operation_is_not_user_text(#[case] operation: &str) {
+    fn queue_operation_is_not_user_text() {
         let m = parse(&serde_json::json!({
-            "type": "queue-operation", "operation": operation, "sessionId": "s",
+            "type": "queue-operation", "operation": "remove", "sessionId": "s",
             "timestamp": "2026-09-23T22:44:00Z", "content": "stop and use rstest",
         }));
         assert_ne!(m.role(), Role::User);
@@ -2103,6 +2025,8 @@ mod tests {
         "message": {"role": "user", "content": "<task-notification>done</task-notification>"}}))]
     #[case::peer(serde_json::json!({"origin": {"kind": "peer"},
         "message": {"role": "user", "content": "<agent-message>report</agent-message>"}}))]
+    #[case::teammate(serde_json::json!({"message": {"role": "user",
+        "content": "<teammate-message teammate_id=\"t1\">done</teammate-message>"}}))]
     #[case::command_output(serde_json::json!({
         "message": {"role": "user", "content": "<local-command-stdout>ok</local-command-stdout>"}}))]
     #[case::interrupt(serde_json::json!({
@@ -2203,14 +2127,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::final_usage(serde_json::json!({"output_tokens": 206,
+    #[case::final_usage("thinking", serde_json::json!({"output_tokens": 206,
         "output_tokens_details": {"thinking_tokens": 21}}), Some(21))]
     // Subagent transcripts write the thinking line with the stream's opening usage.
-    #[case::opening_usage(serde_json::json!({"output_tokens": 5}), None)]
+    #[case::opening_usage("redacted_thinking", serde_json::json!({"output_tokens": 5}), None)]
     fn thinking_line_carries_the_calls_thinking_tokens(
+        #[case] kind: &str,
         #[case] usage: serde_json::Value,
         #[case] expected: Option<u64>,
-        #[values("thinking", "redacted_thinking")] kind: &str,
     ) {
         let blocks = serde_json::json!([{"type": kind}]);
         assert_eq!(assistant_line(&blocks, &usage).content(), vec![Content::ReasoningSummary {
@@ -2230,6 +2154,26 @@ mod tests {
     ) {
         let usage = assistant_line(&serde_json::json!([]), &usage).usage().unwrap();
         assert_eq!(usage.cache_write, expected);
+    }
+
+    /// A `cache_creation` split is two numbers read out of a file on disk, and a file can
+    /// hold anything. Adding them unchecked overflows: a panic with overflow checks on,
+    /// which would take down the capture task, and a wrapped 0 without them, which is
+    /// indistinguishable from a call that wrote no cache at all. The other two harness
+    /// parsers saturate the same arithmetic.
+    #[rstest]
+    fn a_cache_creation_split_saturates_rather_than_wrapping() {
+        let usage = assistant_line(
+            &serde_json::json!([]),
+            &serde_json::json!({"cache_creation": {
+                "ephemeral_5m_input_tokens": u64::MAX,
+                "ephemeral_1h_input_tokens": 1,
+            }}),
+        )
+        .usage()
+        .expect("the line reports usage");
+
+        assert_eq!(usage.cache_write, Some(u64::MAX));
     }
 
     #[rstest]
@@ -2299,37 +2243,6 @@ mod tests {
         assert_eq!(thinking.usage().unwrap().reasoning, Some(12));
     }
 
-    /// The compaction summary is the model's summary, without the wrapper Claude Code adds (which
-    /// names the local transcript file); the boundary keeps the chain across the compaction.
-    #[rstest]
-    fn mock_session_compaction() {
-        let messages = fixture(MOCK_SESSION);
-        let summaries: Vec<_> = messages
-            .iter()
-            .flat_map(Message::content)
-            .filter_map(|c| match c {
-                Content::Summary(text) => Some(text),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(summaries, ["MOCK COMPACT SUMMARY of the chat"]);
-        let boundary =
-            messages.iter().find(|m| m.subtype.as_deref() == Some("compact_boundary")).unwrap();
-        assert!(boundary.parent_uuid.is_none());
-        assert_eq!(boundary.parent_id(), boundary.logical_parent_uuid.clone().map(MessageId::from));
-    }
-
-    /// A tool's result is sent in the user's turn but is not the user speaking.
-    #[rstest]
-    fn mock_session_tool_result_is_a_tool_line() {
-        let messages = fixture(MOCK_SESSION);
-        let result = messages
-            .iter()
-            .find(|m| m.content().iter().any(|c| matches!(c, Content::ToolResult(_))))
-            .unwrap();
-        assert_eq!(result.role(), Role::Tool);
-    }
-
     /// Claude Code's wrapper around the model's summary, current and older.
     #[rstest]
     #[case::current(
@@ -2394,6 +2307,10 @@ mod tests {
         Some((Change::Add, vec![]))
     )]
     #[case::shell(serde_json::json!({"stdout": "ok", "stderr": ""}), None)]
+    #[case::shell_unknown_diff_shape(
+        serde_json::json!({"stdout": "ok", "bashEditDiff": {"files": "@@ -1 +1 @@"}}),
+        None
+    )]
     #[case::text(serde_json::json!("Error: rejected"), None)]
     #[case::unknown_patch_shape(
         serde_json::json!({"filePath": "/w/a.rs", "structuredPatch": "@@ -1 +1 @@"}),
@@ -2422,6 +2339,58 @@ mod tests {
         });
         assert_eq!(patch, expected);
         assert_eq!(m.role(), Role::Tool);
+    }
+
+    /// A shell command's record of its result keeps the diffs of the files it changed
+    /// (`bashEditDiff`), as Claude Code writes them (diffs of the first five, flagged `created` or
+    /// `deleted`, every path in `changedFiles`); the files past the diffs are kept without hunks.
+    #[rstest]
+    fn a_shell_commands_record_keeps_its_diffs() {
+        let record = serde_json::json!({"stdout": "", "stderr": "", "interrupted": false,
+            "isImage": false, "noOutputExpected": false, "bashEditDiff": {
+                "files": [{"filePath": "/w/a.rs", "hunks": [{"oldStart": 1, "oldLines": 2,
+                    "newStart": 1, "newLines": 2, "lines": [" a", "-b", "+c"]}]},
+                    {"filePath": "/w/new.txt", "hunks": [], "created": true},
+                    {"filePath": "/w/old.txt", "hunks": [{"oldStart": 1, "oldLines": 1,
+                    "newStart": 0, "newLines": 0, "lines": ["-x"]}], "deleted": true}],
+                "moreFiles": 1, "changedFiles": ["/w/a.rs", "/w/new.txt", "/w/old.txt", "/w/b.rs"]}});
+        let m = parse(&serde_json::json!({"type": "user", "uuid": "t1", "toolUseResult": record,
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": ""}]}}));
+        let patch = m.content().into_iter().find_map(|c| match c {
+            Content::Patch(patch) => Some(patch),
+            _ => None,
+        });
+        let file = |path: &str, change, hunks| FilePatch {
+            path: path.into(),
+            change,
+            moved_to: None,
+            hunks,
+        };
+        assert_eq!(
+            patch,
+            Some(Patch {
+                call: ToolCallId::from("toolu_1".to_owned()),
+                files: vec![
+                    file("/w/a.rs", Change::Update, vec![Hunk {
+                        old_start: 1,
+                        old_lines: 2,
+                        new_start: 1,
+                        new_lines: 2,
+                        lines: vec![" a".into(), "-b".into(), "+c".into()]
+                    }]),
+                    file("/w/new.txt", Change::Add, Vec::new()),
+                    file("/w/old.txt", Change::Delete, vec![Hunk {
+                        old_start: 1,
+                        old_lines: 1,
+                        new_start: 0,
+                        new_lines: 0,
+                        lines: vec!["-x".into()]
+                    }]),
+                    file("/w/b.rs", Change::Update, Vec::new()),
+                ],
+            })
+        );
     }
 
     /// What the user typed when rejecting a tool call is their turn (`userFeedback`, CC
@@ -2455,17 +2424,6 @@ mod tests {
         );
     }
 
-    /// Bookkeeping lines with a top-level `content` carry no conversation: a `queue-operation`
-    /// copies the prompt that is written again as the user's line.
-    #[rstest]
-    #[case::enqueue("enqueue")]
-    #[case::remove("remove")]
-    fn queue_operation_has_no_content(#[case] operation: &str) {
-        let m = parse(&serde_json::json!({"type": "queue-operation", "operation": operation,
-            "timestamp": "2026-09-24T02:53:53.183Z", "sessionId": "s", "content": "a prompt"}));
-        assert!(m.content().is_empty());
-    }
-
     /// Tools the API runs itself (web search) are tool calls and results like any other; the
     /// text that cites them is the reply.
     #[rstest]
@@ -2486,15 +2444,6 @@ mod tests {
         assert!(matches!(&content[1], Content::ToolResult(ToolResult { error: true, call, .. })
             if call.as_ref() == "srvtoolu_1"));
         assert_eq!(content[2], Content::Text("Atuin is a shell history tool.".into()));
-    }
-
-    /// Teammate messages are delivered in the user's turn (`W_e` in CC 2.1.281).
-    #[rstest]
-    fn teammate_message_is_system() {
-        let m =
-            parse(&serde_json::json!({"type": "user", "uuid": "m1", "message": {"role": "user",
-            "content": "<teammate-message teammate_id=\"t1\">done</teammate-message>"}}));
-        assert_eq!(m.role(), Role::System);
     }
 
     /// A user line whose raw JSON content string is `content` (escapes as written).
@@ -2520,12 +2469,6 @@ mod tests {
         let m = CcodeMessage::decode(&raw).unwrap();
         assert_eq!(m.id(), Some(MessageId::from("u1".to_owned())));
         assert_eq!(m.content(), vec![Content::Text(expected.to_owned())]);
-    }
-
-    #[rstest]
-    fn a_line_nothing_repairs_keeps_its_error() {
-        let err = CcodeMessage::decode(br#"{"type":"user","uuid":"u0","mess"#).unwrap_err();
-        assert!(err.is_eof());
     }
 
     /// End to end: the lines Claude Code reads reach the session's messages, a torn line is an

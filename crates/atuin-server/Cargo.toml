@@ -15,6 +15,8 @@ version.workspace = true
 # is for the shell-integrated client.
 [package.metadata.dist]
 installers = ["shell", "powershell"]
+# The workspace's other dist features are for the client.
+features = ["vendored-tls"]
 
 [lib]
 name = "atuin_server"
@@ -30,7 +32,7 @@ path = "src/bin/main.rs"
 vendored-tls = ["reqwest/native-tls-vendored"]
 
 [dependencies]
-atuin-common = { workspace = true, features = ["db"] }
+atuin-common = { workspace = true, features = ["cli-reference", "db", "sqlite"] }
 atuin-domain = { workspace = true, features = ["axum"] }
 
 argon2 = { workspace = true }
@@ -44,17 +46,18 @@ eyre = { workspace = true }
 fs-err = { workspace = true }
 i18n-embed = { workspace = true }
 ipnet = { workspace = true }
+jiff = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
-rand = { workspace = true }
 reqwest = { workspace = true }
 rpassword = { workspace = true }
 rust-embed = { workspace = true }
 secrecy = { workspace = true }
+schemars = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 sqlx = { workspace = true, features = ["postgres", "sqlite", "mysql", "regexp", "tls-native-tls"] }
 thiserror = { workspace = true }
-time = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
@@ -63,20 +66,28 @@ tracing-subscriber = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 
+[target.'cfg(target_env = "musl")'.dependencies]
+tikv-jemallocator = { workspace = true }
+
 # Integration tests in tests/ spin up a real server and drive it with the
 # client's api_client. atuin-client is only a dev dependency here so the client
 # binary crate stays free of server/postgres deps (see issue #2884).
 [dev-dependencies]
 # TODO(taylordotfish): in Rust 1.99 we can change this to `workspace = true`
-atuin-client = { path = "../atuin-client", version = "18.24.4", default-features = false, features = ["sync"] }
+atuin-client = { path = "../atuin-client", version = "18.30.1", default-features = false, features = ["sync"] }
+atuin-common = { workspace = true, features = ["test-utils"] }
+criterion = { workspace = true }
 futures-util = { workspace = true }
 percent-encoding = { workspace = true }
 proptest = { workspace = true }
-regex = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 tracing-tree = { workspace = true }
+
+[[bench]]
+name = "requests"
+harness = false
 
 [lints]
 workspace = true

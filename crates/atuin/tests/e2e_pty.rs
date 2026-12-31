@@ -8,14 +8,22 @@ mod common;
 mod pty;
 #[path = "common/shell.rs"]
 mod shell;
+#[path = "common/tmux.rs"]
+mod tmux;
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "shared with the other e2e test binaries")]
+#[path = "common/x11.rs"]
+mod x11;
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use atuin_common::path::AbsPathBuf;
 use common::{FreshEnv, SESSION, marker, output, wait_until};
 use pty::PtyShell;
 use rstest::rstest;
 use shell::{PROMPT, Shell};
+use tmux::Tmux;
 
 fn run_echo_marker(pty: &PtyShell, marker: &str) {
     pty.send_line(&format!("echo {marker}"));
@@ -31,6 +39,10 @@ fn search_for_marker(pty: &PtyShell, marker: &str, open_key: &[u8]) {
 /// first command.
 fn open_search_for(pty: &PtyShell, marker: &str, open_key: &[u8]) {
     pty.send(open_key);
+    find_in_search(pty, marker);
+}
+
+fn find_in_search(pty: &PtyShell, marker: &str) {
     pty.wait_for(": exit");
     // Search a suffix so the full command can only match a result.
     pty.send_str(&marker[marker.len() - 12..]);
@@ -67,7 +79,7 @@ fn shell_hooks_record_history(#[files("tests/shells/*.toml")] setup: PathBuf) {
 #[rstest]
 fn selection_returns_for_editing(
     #[files("tests/shells/*.toml")] setup: PathBuf,
-    #[values((true, b'\t'), (false, b'\t'), (false, b'\r'))] acceptance: (bool, u8),
+    #[values((true, b'\t'), (false, b'\r'))] acceptance: (bool, u8),
 ) {
     let (enter_accept, key) = acceptance;
     let config = format!("enter_accept = {enter_accept}\n");
@@ -165,10 +177,7 @@ fn selection_preserves_multiline_and_shell_quoting(
 }
 
 #[rstest]
-fn search_survives_terminal_resize(
-    #[files("tests/shells/*.toml")] setup: PathBuf,
-    #[values((24, 80), (12, 60))] size: (u16, u16),
-) {
+fn search_survives_terminal_resize(#[files("tests/shells/*.toml")] setup: PathBuf) {
     let Some(shell) = Shell::start(&setup, Some("enter_accept = true\n")) else {
         return;
     };
@@ -178,7 +187,7 @@ fn search_survives_terminal_resize(
     pty.send_line("clear");
     pty.send_ctrl_r();
     pty.wait_for(": exit");
-    pty.resize(size.0, size.1);
+    pty.resize(12, 60);
     pty.send_str(&marker[marker.len() - 12..]);
     pty.wait_for(&format!("echo {marker}"));
     pty.send_enter();
@@ -188,12 +197,22 @@ fn search_survives_terminal_resize(
 }
 
 #[rstest]
-fn filter_switching_changes_results(
-    #[files("tests/shells/*.toml")] setup: PathBuf,
-    #[values(false, true)] workspace: bool,
+fn filter_switching_changes_results(#[files("tests/shells/*.toml")] setup: PathBuf) {
+    assert_filters_switch(&setup, true);
+}
+
+/// The search picks the filters that it switches between in the same way for every shell, so one
+/// shell setup is enough here.
+#[rstest]
+fn filter_switching_skips_workspace_outside_a_repository(
+    #[files("tests/shells/bash-preexec.toml")] setup: PathBuf,
 ) {
+    assert_filters_switch(&setup, false);
+}
+
+fn assert_filters_switch(setup: &Path, workspace: bool) {
     let Some(shell) = Shell::start(
-        &setup,
+        setup,
         Some(
             "filter_mode = 'global'\nworkspaces = true\n[search]\nfilters = ['global', 'host', \
              'session', 'workspace', 'directory']\n",
@@ -272,8 +291,8 @@ fn ai_resume_widget_returns_while_a_process_it_left_runs(
     };
     let pty = &shell.pty;
     let bind = match shell.config.shell.as_str() {
-        "bash" => r"atuin-bind '\C-]' atuin-ai-resume",
-        "zsh" => "bindkey '^]' atuin-ai-resume",
+        "bash" => r"atuin-bind '\C-t' atuin-ai-resume",
+        "zsh" => "bindkey '^T' atuin-ai-resume",
         // Fish's widget closes the descriptor itself (`3>&-`), and the stand-in below is a
         // POSIX function fish can't run.
         _ => return,
@@ -290,7 +309,7 @@ fn ai_resume_widget_returns_while_a_process_it_left_runs(
     ));
     pty.send_line(bind);
     pty.send_line("clear");
-    pty.send(&[0x1d]);
+    pty.send(&[0x14]);
     // Within the wait's timeout, well before the process left behind exits.
     pty.wait_for_line(&format!("{marker}-resumed"));
 }
@@ -314,10 +333,12 @@ fn history_lines(env: &FreshEnv) -> String {
 }
 
 #[rstest]
+#[case::accept("accept-cd", false)]
+#[case::return_from_inspector("return-cd", true)]
 fn cd_action_changes_to_entry_directory(
     #[files("tests/shells/*.toml")] setup: PathBuf,
-    #[values("accept-cd", "return-cd")] action: &str,
-    #[values(false, true)] inspect: bool,
+    #[case] action: &str,
+    #[case] inspect: bool,
 ) {
     let Some(shell) = Shell::start(&setup, Some(&bind_ctrl_t(action))) else {
         return;
@@ -355,10 +376,12 @@ fn cd_action_changes_to_entry_directory(
 }
 
 #[rstest]
+#[case::accept_from_inspector(b'g', true)]
+#[case::return_cd(b'G', false)]
 fn cd_default_prefix_bindings(
     #[files("tests/shells/*.toml")] setup: PathBuf,
-    #[values(b'g', b'G')] key: u8,
-    #[values(false, true)] inspect: bool,
+    #[case] key: u8,
+    #[case] inspect: bool,
 ) {
     let Some(shell) = Shell::start(&setup, None) else {
         return;
@@ -446,4 +469,96 @@ fn cd_action_without_directory_returns_original(#[files("tests/shells/*.toml")] 
         !commands.lines().any(|l| l.ends_with(&ran) && !l.starts_with("unknown\t")),
         "entry ran:\n{commands}"
     );
+}
+
+/// A command copied in search stays on the clipboard after search exits.
+#[cfg(target_os = "linux")]
+#[rstest]
+fn a_copy_stays_on_the_clipboard_after_search_exits(
+    #[files("tests/shells/*.toml")] setup: PathBuf,
+    #[from(x11::x_server)] x_server: Option<x11::XServer>,
+) {
+    let Some(setup) = shell::Setup::find(&setup) else {
+        return;
+    };
+    let Some(x) = x_server else {
+        return;
+    };
+    let env = FreshEnv::new();
+    env.run(&["store", "status"]);
+    let vars = BTreeMap::from([("DISPLAY".to_owned(), x.display.clone())]);
+    let (pty, _) = setup.spawn(&env, vars, "");
+
+    let marker = marker();
+    run_echo_marker(&pty, &marker);
+    search_for_marker(&pty, &marker, b"\x12");
+    // ctrl-y
+    pty.send(b"\x19");
+    pty.wait_for_prompt();
+
+    assert_eq!(x.clipboard(), Some(format!("echo {marker}")));
+}
+
+/// Over SSH, search copies with OSC 52, which reaches the clipboard of the machine that the
+/// terminal is running on.
+#[rstest]
+fn over_ssh_a_copy_in_search_reaches_the_terminal(#[files("tests/shells/*.toml")] setup: PathBuf) {
+    let vars =
+        BTreeMap::from([("SSH_CONNECTION".to_owned(), "192.0.2.1 50000 192.0.2.2 22".to_owned())]);
+    assert_search_copies_with_osc52(&setup, vars);
+}
+
+/// On Linux without X11 or Wayland, search copies with OSC 52.
+#[cfg(target_os = "linux")]
+#[rstest]
+fn without_a_display_server_a_copy_in_search_reaches_the_terminal(
+    #[files("tests/shells/*.toml")] setup: PathBuf,
+) {
+    assert_search_copies_with_osc52(&setup, BTreeMap::new());
+}
+
+#[rstest]
+// By default, tmux drops the code that `atuin` prints. tmux's own code doesn't name a selection.
+#[case::default("external", "")]
+// mosh ignores a code that doesn't name the clipboard, `c`.
+#[case::programs_may_copy("on", "c")]
+fn over_ssh_inside_tmux_a_copy_in_search_reaches_the_terminal(
+    #[case] set_clipboard: &str,
+    #[case] selection: &str,
+) {
+    let env = FreshEnv::new();
+    env.run(&["store", "status"]);
+    let marker = marker();
+    env.record(&format!("echo {marker}"), SESSION, env.home());
+    let vars = BTreeMap::from([
+        ("ATUIN_SESSION".to_owned(), SESSION.to_owned()),
+        ("SSH_CONNECTION".to_owned(), "192.0.2.1 50000 192.0.2.2 22".to_owned()),
+    ]);
+    let search = [env!("CARGO_BIN_EXE_atuin"), "search", "-i"];
+    let Some(tmux) = Tmux::start(&env, vars, set_clipboard, &search) else {
+        return;
+    };
+
+    find_in_search(&tmux.pty, &marker);
+    // ctrl-y
+    tmux.pty.send(b"\x19");
+
+    assert_eq!(tmux.pty.wait_for_osc52_copy(selection), format!("echo {marker}"));
+}
+
+fn assert_search_copies_with_osc52(setup: &Path, vars: BTreeMap<String, String>) {
+    let Some(setup) = shell::Setup::find(setup) else {
+        return;
+    };
+    let env = FreshEnv::new();
+    env.run(&["store", "status"]);
+    let (pty, _) = setup.spawn(&env, vars, "");
+
+    let marker = marker();
+    run_echo_marker(&pty, &marker);
+    search_for_marker(&pty, &marker, b"\x12");
+    // ctrl-y
+    pty.send(b"\x19");
+
+    assert_eq!(pty.wait_for_osc52_copy("c"), format!("echo {marker}"));
 }

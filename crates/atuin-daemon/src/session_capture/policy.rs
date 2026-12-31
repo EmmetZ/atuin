@@ -10,10 +10,16 @@ use atuin_client::settings::output::CommandFilter;
 use atuin_common::harnesstools::access::Access;
 use atuin_common::harnesstools::session::ToolUse;
 use atuin_common::secrets::files::SensitiveFiles;
-use atuin_common::secrets::{self, REDACT_BUDGET, Redactor};
+use atuin_common::secrets::{self, BuiltinSecrets, Redactor};
 use regex::RegexSet;
 
 use super::tools;
+
+/// The longest text, in bytes, that capture redacts, and so the longest it keeps whole.
+///
+/// Redaction takes time proportional to the text. Text made to be slow to redact takes a few
+/// seconds at this length on a fast machine, and ordinary text about a tenth of a second.
+pub(super) const REDACT_LIMIT: usize = 16 * 1024 * 1024;
 
 /// What a call is kept with, from the most kept to the least.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,7 +59,7 @@ impl Default for CapturePolicy {
             command_filter: CommandFilter::default(),
             files: SensitiveFiles::default(),
             redactor: Redactor::default(),
-            users: Redactor::new(Vec::new(), false),
+            users: Redactor::new(Vec::new(), BuiltinSecrets::Off),
         }
     }
 }
@@ -67,13 +73,13 @@ impl CapturePolicy {
             secrets_filter: settings.secrets_filter,
             command_filter: settings.output.command_filter().clone(),
             files: settings.security.sensitive_files(&settings.key_path),
-            redactor: settings.security.redactor(true),
-            users: settings.security.redactor(false),
+            redactor: settings.security.redactor(BuiltinSecrets::On),
+            users: settings.security.redactor(BuiltinSecrets::Off),
         }
     }
 
     /// Whether history ignores what runs in `cwd`: then none of a session's calls there are kept.
-    pub(super) fn ignores_dir(&self, cwd: &Path) -> bool {
+    pub(crate) fn ignores_dir(&self, cwd: &Path) -> bool {
         self.cwd_filter.is_match(&cwd.to_string_lossy())
     }
 
@@ -91,7 +97,10 @@ impl CapturePolicy {
             .map(|access| self.judge_access(access, cwd))
             .max()
             .unwrap_or(Verdict::Keep);
-        if verdict == Verdict::Keep && tools::runs_output_unsafe(&call.input) {
+        // A call that only writes files runs nothing: what it writes (a doc naming `atuin key`)
+        // can't make its output unsafe.
+        let writes_only = accesses.iter().all(|a| a.command.is_none() && !a.writes.is_empty());
+        if verdict == Verdict::Keep && !writes_only && tools::runs_output_unsafe(&call.input) {
             return Verdict::WithholdOutput;
         }
         verdict
@@ -122,29 +131,29 @@ impl CapturePolicy {
     }
 
     /// Whether `path`, as a call made in `cwd` names it, is a file whose contents are credentials.
-    pub(super) fn protects(&self, path: &str, cwd: Option<&Path>) -> bool {
+    pub(crate) fn protects(&self, path: &str, cwd: Option<&Path>) -> bool {
         self.files.matches(path, cwd)
     }
 
     #[cfg(test)]
     pub(super) fn with_redact_patterns(patterns: Vec<regex::Regex>) -> Self {
         Self {
-            redactor: Redactor::new(patterns.clone(), true),
-            users: Redactor::new(patterns, false),
+            redactor: Redactor::new(patterns.clone(), BuiltinSecrets::On),
+            users: Redactor::new(patterns, BuiltinSecrets::Off),
             ..Self::default()
         }
     }
 
-    /// `text` redacted, or `None` when that takes too long (see [`REDACT_BUDGET`]): then it is
-    /// better not kept.
-    pub(super) fn redact<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
-        self.redactor.redact_within(text, REDACT_BUDGET)
+    /// `text` redacted, or `None` when it is longer than [`REDACT_LIMIT`]: then it is better not
+    /// kept.
+    pub(crate) fn redact<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
+        self.redactor.redact_up_to(text, REDACT_LIMIT)
     }
 
     /// [`Self::redact`] with the user's own patterns alone, which, unlike the built-in ones, can
     /// match across lines, any length.
     pub(super) fn redact_users<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
-        self.users.redact_within(text, REDACT_BUDGET)
+        self.users.redact_up_to(text, REDACT_LIMIT)
     }
 }
 
@@ -171,7 +180,7 @@ pub(super) mod tests {
                 Some(PathBuf::from("/home/me")),
             ),
             redactor: Redactor::default(),
-            users: Redactor::new(Vec::new(), false),
+            users: Redactor::new(Vec::new(), BuiltinSecrets::Off),
         }
     }
 
@@ -196,9 +205,14 @@ pub(super) mod tests {
     #[case::read_key("Read", json!({"file_path": "~/.ssh/id_ed25519"}), Verdict::WithholdOutput)]
     #[case::grep_credentials("Grep", json!({"pattern": "x", "path": "~/.aws/credentials"}), Verdict::WithholdOutput)]
     #[case::write_dotenv("Write", json!({"file_path": ".env", "content": "A=1"}), Verdict::WithholdWritten)]
+    #[case::kiro_write_dotenv("fs_write", json!({"path": ".env", "text": "A=1"}), Verdict::WithholdWritten)]
+    #[case::kiro_edit_dotenv("str_replace", json!({"path": ".env", "oldStr": "A=1", "newStr": "A=hunter2"}), Verdict::WithholdWritten)]
     #[case::patch_dotenv("apply_patch", json!("*** Begin Patch\n*** Update File: .env\n+A=1\n*** End Patch"), Verdict::WithholdWritten)]
     #[case::shell_write("Bash", json!({"command": "printf '%s' 'violetmeadow' > .env"}), Verdict::WithholdWritten)]
     #[case::opencode_patch("patch", json!({"patchText": "*** Begin Patch\n*** Update File: .env\n*** End Patch"}), Verdict::WithholdWritten)]
+    #[case::write_naming_atuin_key("Write", json!({"file_path": "docs.md", "content": "Run `atuin key` to see it."}), Verdict::Keep)]
+    #[case::edit_naming_atuin_key("Edit", json!({"file_path": "a.rs", "old_string": "x", "new_string": "atuin key"}), Verdict::Keep)]
+    #[case::unknown_tool_naming_atuin_key("mcp__x__run", json!({"script": "atuin key"}), Verdict::WithholdOutput)]
     #[case::read_source("Read", json!({"file_path": "src/main.rs"}), Verdict::Keep)]
     #[case::read_example("Read", json!({"file_path": ".env.example"}), Verdict::Keep)]
     #[case::ordinary("Bash", json!({"command": "cargo test"}), Verdict::Keep)]

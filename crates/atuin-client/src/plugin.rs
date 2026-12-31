@@ -50,16 +50,6 @@ impl OfficialPluginRegistry {
     }
 
     #[must_use]
-    pub fn get_plugin(&self, name: &str) -> Option<&OfficialPlugin> {
-        self.plugins.get(name)
-    }
-
-    #[must_use]
-    pub fn is_official_plugin(&self, name: &str) -> bool {
-        self.plugins.contains_key(name)
-    }
-
-    #[must_use]
     pub fn get_install_message(&self, name: &str) -> Option<&str> {
         self.plugins.get(name).map(|plugin| plugin.install_message.as_str())
     }
@@ -93,6 +83,7 @@ impl Drop for PluginContext {
 #[cfg(windows)]
 struct UpdateOnWindowsContext {
     initial_exe: Option<std::path::PathBuf>,
+    _on_abort: Option<atuin_common::panic::OnPanicAbort>,
 }
 
 #[cfg(windows)]
@@ -107,7 +98,24 @@ impl UpdateOnWindowsContext {
             Some(exe)
         });
 
-        Self { initial_exe }
+        let on_abort = initial_exe.clone().map(|exe| {
+            atuin_common::panic::OnPanicAbort::new(Box::new(move || {
+                let _ = Self::roll_back(&exe);
+            }))
+        });
+
+        Self {
+            initial_exe,
+            _on_abort: on_abort,
+        }
+    }
+
+    /// If the update failed, give the current exe its initial name again.
+    fn roll_back(exe: &std::path::Path) -> std::io::Result<()> {
+        if exe.exists() {
+            return Ok(());
+        }
+        std::fs::rename(exe.with_file_name(Self::OLD_FILE_NAME), exe)
     }
 }
 
@@ -115,15 +123,12 @@ impl UpdateOnWindowsContext {
 impl Drop for UpdateOnWindowsContext {
     fn drop(&mut self) {
         if let Some(exe) = &self.initial_exe
-            && !exe.exists()
+            && let Err(e) = Self::roll_back(exe)
         {
-            // The update failed, roll back the current exe to its initial name.
-            std::fs::rename(exe.with_file_name(Self::OLD_FILE_NAME), exe).unwrap_or_else(|e| {
-                atuin_common::userio::log::error!(
-                    "plugin-update-rollback-failed",
-                    error = e.to_string()
-                );
-            });
+            atuin_common::userio::log::error!(
+                "plugin-update-rollback-failed",
+                error = e.to_string()
+            );
         }
     }
 }
@@ -133,21 +138,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-
-    #[rstest]
-    fn test_registry_creation() {
-        let registry = OfficialPluginRegistry::new();
-        assert!(registry.is_official_plugin("update"));
-        assert!(!registry.is_official_plugin("nonexistent"));
-    }
-
-    #[rstest]
-    fn test_get_plugin() {
-        let registry = OfficialPluginRegistry::new();
-        let plugin = registry.get_plugin("update");
-        assert!(plugin.is_some());
-        assert_eq!(plugin.unwrap().name, "update");
-    }
 
     #[rstest]
     fn test_get_install_message() {

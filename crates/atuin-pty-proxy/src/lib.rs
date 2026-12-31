@@ -1,7 +1,13 @@
+/// The proxy's work on each read of the child's output, for the benchmarks.
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod bench;
 #[cfg(unix)]
 mod capture;
 #[cfg(unix)]
 mod debug;
+#[cfg(unix)]
+mod fish;
 #[cfg(unix)]
 mod foreground;
 #[cfg(unix)]
@@ -10,6 +16,8 @@ mod i18n;
 mod parser;
 #[cfg(unix)]
 mod pty_proxy;
+#[cfg(unix)]
+mod rex;
 #[cfg(unix)]
 mod runtime;
 #[cfg(unix)]
@@ -20,7 +28,9 @@ mod title;
 #[cfg(unix)]
 pub use capture::{CaptureConfig, CommandCapture, CommandCaptureSink};
 #[cfg(unix)]
-pub use pty_proxy::{PtyProxy, Shell, init_script};
+pub use pty_proxy::{PtyProxy, Shell, current_shell_is_exempt, init_script};
+#[cfg(unix)]
+pub use rex::revive_reader;
 #[cfg(unix)]
 pub use screen::{is_pty_proxy_child, parent_socket_path};
 
